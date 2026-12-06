@@ -46,7 +46,7 @@ function Read-ConfigFile([string]$path) {
 }
 
 $Config = Read-ConfigFile $ConfigPath
-$AppVersion = "v1.8.0"
+$AppVersion = "v1.9.0"
 $UpdateRepo = "dh666i/imageBot"
 $script:ShutdownRequested = $false
 
@@ -104,12 +104,26 @@ function Normalize-BaseUrl([string]$url) {
     return $value
 }
 
+function Get-InitialImageModel([string]$base) {
+    if ($base -eq "https://www.chichiapi.cn") { return "gpt-image-2.6-super" }
+    return "gpt-image-2.6-flare"
+}
+
+function Resolve-RequestApiKey($payload, [string]$base) {
+    $explicitKey = ([string](Get-Prop $payload "api_key" "")).Trim()
+    if ($explicitKey.Length -gt 0) { return $explicitKey }
+    if (-not [string]::IsNullOrWhiteSpace($ApiKey) -and -not [string]::Equals($base, $BaseUrl, [StringComparison]::Ordinal)) {
+        throw (New-HttpException 400 "接口地址已更换，请填写新地址的密钥。不会向其他地址发送原来保存的密钥。")
+    }
+    return $ApiKey
+}
+
 function Apply-RuntimeConfigFromFile {
     $script:Config = Read-ConfigFile $ConfigPath
     $script:BaseUrlRaw = ConfigValue "OPENAI_BASE_URL" "https://www.chichiapi.cn/"
     $script:BaseUrl = Normalize-BaseUrl $script:BaseUrlRaw
     $script:ApiKey = ConfigValue "OPENAI_API_KEY" ""
-    $script:DefaultModel = ConfigValue "OPENAI_IMAGE_MODEL" "gpt-image-2.6-flare"
+    $script:DefaultModel = ConfigValue "OPENAI_IMAGE_MODEL" (Get-InitialImageModel $script:BaseUrl)
     $script:RequestMode = (ConfigValue "IMAGEBOT_REQUEST_MODE" "auto").Trim().ToLowerInvariant()
     if ($script:RequestMode -notin @("auto", "basic", "full")) { $script:RequestMode = "auto" }
     $script:HostName = ConfigValue "IMAGE_WEBUI_HOST" "127.0.0.1"
@@ -364,6 +378,64 @@ function Save-ImageFromBase64([string]$base64, [string]$mime, [string]$prefix, [
     }
 }
 
+function Test-ProviderImageUrl([string]$url, [string]$base) {
+    $uri = $null
+    return ($base -eq "https://www.chichiapi.cn" -and [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri) -and
+        $uri.Scheme -eq "https" -and $uri.IsDefaultPort -and -not $uri.UserInfo -and $uri.DnsSafeHost -eq "image.cjyyswq.com")
+}
+
+function Save-ProviderImage([string]$url, [string]$base, [string]$prefix, [int]$index, [int]$timeoutMs) {
+    if (-not $SaveOutputs -or $timeoutMs -lt 100 -or -not (Test-ProviderImageUrl $url $base)) { return $null }
+    $request = [Net.HttpWebRequest]::Create($url)
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = $timeoutMs
+    $request.ReadWriteTimeout = $timeoutMs
+    $request.Accept = "image/png,image/jpeg,image/webp"
+    $response = $null
+    $stream = $null
+    $buffer = [IO.MemoryStream]::new()
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $limit = 32MB
+    try {
+        $response = $request.GetResponse()
+        if ([int]$response.StatusCode -ne 200 -or $response.ContentLength -gt $limit) { return $null }
+        $stream = $response.GetResponseStream()
+        $chunk = [byte[]]::new(65536)
+        while ($true) {
+            $remaining = $timeoutMs - [int]$timer.ElapsedMilliseconds
+            if ($remaining -le 0) { return $null }
+            if ($stream.CanTimeout) { $stream.ReadTimeout = $remaining }
+            $count = $stream.Read($chunk, 0, $chunk.Length)
+            if ($count -eq 0) { break }
+            if ($buffer.Length + $count -gt $limit) { return $null }
+            $buffer.Write($chunk, 0, $count)
+        }
+        if ($buffer.Length -lt 12 -or ($response.ContentLength -ge 0 -and $buffer.Length -ne $response.ContentLength)) { return $null }
+        $bytes = $buffer.GetBuffer()
+        $signature = [BitConverter]::ToString($bytes, 0, 12)
+        $mime = if ($signature.StartsWith("89-50-4E-47-0D-0A-1A-0A")) { "image/png" }
+            elseif ($signature.StartsWith("FF-D8-FF")) { "image/jpeg" }
+            elseif ($signature -match '^52-49-46-46-.{11}-57-45-42-50$') { "image/webp" }
+            else { return $null }
+        Ensure-Directory $OutputDir
+        $name = New-OutputFileName $prefix $index $mime
+        $path = Join-Path $OutputDir $name
+        $file = $null
+        try {
+            $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $buffer.WriteTo($file) } finally { $file.Dispose() }
+        } catch {
+            if ($null -ne $file) { [IO.File]::Delete($path) }
+            throw
+        }
+        return [ordered]@{ filename = $name; local_url = "/outputs/$name"; mime_type = $mime; bytes = $buffer.Length }
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+        if ($null -ne $response) { $response.Dispose() }
+        $buffer.Dispose()
+    }
+}
+
 function Write-AppLog([string]$level, [string]$message) {
     try {
         Ensure-Directory $LogDir
@@ -389,12 +461,13 @@ function Redact-Raw($parsed) {
     }
 }
 
-function Normalize-Images($parsed, $apiPayload, [string]$prefix) {
+function Normalize-Images($parsed, $apiPayload, [string]$prefix, [string]$base = "") {
     $images = New-Object System.Collections.ArrayList
     $data = Get-Prop $parsed "data" $null
     if ($null -eq $data) { return @() }
 
     $preferredFormat = [string](Get-Prop $apiPayload "output_format" "png")
+    $downloadTimer = [Diagnostics.Stopwatch]::StartNew()
     $index = 1
     foreach ($item in $data) {
         $b64 = ([string](Get-Prop $item "b64_json" "")).Trim()
@@ -413,6 +486,12 @@ function Normalize-Images($parsed, $apiPayload, [string]$prefix) {
             }
         } elseif ($url.Length -gt 0) {
             $src = $url
+            if ($SaveOutputs -and (Test-ProviderImageUrl $url $base)) {
+                try {
+                    $saved = Save-ProviderImage $url $base $prefix $index (12000 - [int]$downloadTimer.ElapsedMilliseconds)
+                } catch { Write-AppLog "warn" "第 $index 张图片未能下载到本地，已保留原结果链接。" }
+                if ($null -ne $saved) { $src = $saved.local_url; $mime = $saved.mime_type }
+            }
         }
 
         if ($src.Length -gt 0) {
@@ -551,9 +630,11 @@ function Write-HistoryRecord([string]$action, [string]$status, $payload, $result
     $images = @()
     $errorMessage = ""
     $elapsedMs = 0
+    $sentOptions = $payload
     $httpStatus = 0
     $retrySafe = $false
     if ($null -ne $result) {
+        $sentOptions = Get-Prop $result "request" $payload
         $images = Compact-HistoryImages (Get-Prop $result "images" @())
         $err = Get-Prop $result "error" $null
         if ($null -ne $err) {
@@ -578,10 +659,10 @@ function Write-HistoryRecord([string]$action, [string]$status, $payload, $result
         model = [string](Get-Prop $payload "model" $DefaultModel)
         size = [string](Get-Prop $payload "size" "")
         requested_count = [int](Get-Prop $payload "n" 1)
-        quality = [string](Get-Prop $payload "quality" "")
-        complexity = ([string](Get-Prop $payload "complexity" "")).Trim().ToLowerInvariant()
-        background = [string](Get-Prop $payload "background" "")
-        output_format = [string](Get-Prop $payload "output_format" "")
+        quality = [string](Get-Prop $sentOptions "quality" "")
+        complexity = ([string](Get-Prop $sentOptions "complexity" "")).Trim().ToLowerInvariant()
+        background = [string](Get-Prop $sentOptions "background" "")
+        output_format = [string](Get-Prop $sentOptions "output_format" "")
         request_mode = [string](Get-Prop $payload "request_mode" $RequestMode)
         image_count = @($images).Count
         images = @($images)
@@ -904,10 +985,7 @@ function Get-RecentLogLines([int]$limit) {
 
 function Handle-ConfigSave($payload) {
     $base = Normalize-BaseUrl ([string](Get-Prop $payload "base_url" $BaseUrl))
-    $key = ([string](Get-Prop $payload "api_key" $ApiKey)).Trim()
-    if ([string]::IsNullOrWhiteSpace($key) -and -not [string]::IsNullOrWhiteSpace($ApiKey)) {
-        $key = $ApiKey
-    }
+    $key = Resolve-RequestApiKey $payload $base
     $model = ([string](Get-Prop $payload "model" $DefaultModel)).Trim()
     $timeout = Get-RequestInt $payload "timeout_sec" $TimeoutSec 10 1800 "超时"
     $mock = Get-Prop $payload "mock" $MockMode
@@ -940,10 +1018,7 @@ function Handle-ConfigSave($payload) {
 
 function Handle-Diagnostics($payload) {
     $base = Normalize-BaseUrl ([string](Get-Prop $payload "base_url" $BaseUrl))
-    $key = ([string](Get-Prop $payload "api_key" $ApiKey)).Trim()
-    if ([string]::IsNullOrWhiteSpace($key) -and -not [string]::IsNullOrWhiteSpace($ApiKey)) {
-        $key = $ApiKey
-    }
+    $key = Resolve-RequestApiKey $payload $base
     $model = ([string](Get-Prop $payload "model" $DefaultModel)).Trim()
     if ([string]::IsNullOrWhiteSpace($model)) { $model = $DefaultModel }
 
@@ -1033,7 +1108,7 @@ function Get-ConfigSnapshot {
 function Get-ModelPresets {
     $raw = ConfigValue "IMAGEBOT_MODEL_PRESETS" ""
     $presets = New-Object System.Collections.ArrayList
-    foreach ($name in @("gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.5-flare", "gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst-2026-09-08", "gpt-image-2")) {
+    foreach ($name in @("gpt-image-2.6-super", "gpt-image-2-super", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.5-flare", "gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst-2026-09-08", "gpt-image-2")) {
         [void]$presets.Add($name)
     }
     foreach ($name in @($raw -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_.Length -gt 0 })) {
@@ -1045,6 +1120,7 @@ function Get-ModelPresets {
 
 function Get-ImageModelCapabilities([string]$model) {
     $name = ($model + "").Trim().ToLowerInvariant()
+    $super = $name -in @("gpt-image-2.6-super", "gpt-image-2-super")
     $image26 = $name -match '^gpt-image-2\.6-(flare|sunburst)$'
     $image25 = $name -match '^gpt-image-2\.5-(flare|sunburst)(-\d{4}-\d{2}-\d{2})?$'
     $image2 = $name -match '^gpt-image-2(-\d{4}-\d{2}-\d{2})?$'
@@ -1056,7 +1132,8 @@ function Get-ImageModelCapabilities([string]$model) {
         $sizes = [ordered]@{ multiple_of = 16; max_side = 3840; max_ratio = 3; min_pixels = 655360; max_pixels = 8294400 }
     }
     return [ordered]@{
-        known = ($image26 -or $image25 -or $image2 -or $image1)
+        known = ($super -or $image26 -or $image25 -or $image2 -or $image1)
+        prefer_basic = $super
         qualities = $qualities
         supports_complexity = $image26
         complexities = @(if ($image26) { "low"; "medium"; "high" })
@@ -1110,11 +1187,29 @@ function Assert-ImageComplexity([string]$model, [string]$complexity) {
 function Apply-RequestCompatibility($apiPayload, [string]$mode = "") {
     $effectiveMode = ([string]$mode).Trim().ToLowerInvariant()
     if ([string]::IsNullOrWhiteSpace($effectiveMode)) { $effectiveMode = $RequestMode }
-    if ($effectiveMode -eq "basic") {
+    if ($effectiveMode -eq "basic" -or ($effectiveMode -eq "auto" -and (Get-ImageModelCapabilities $apiPayload.model).prefer_basic)) {
         foreach ($name in @("quality", "complexity", "background", "output_format", "output_compression")) {
             [void]$apiPayload.Remove($name)
         }
+    } else {
+        Assert-ImageQuality $apiPayload.model $apiPayload.quality
+        Assert-ImageComplexity $apiPayload.model $apiPayload.complexity
     }
+}
+
+function Get-ImageRequestOptions($payload, [string]$model) {
+    $options = New-CompactHashtable @{
+        model = $model
+        quality = ([string](Get-Prop $payload "quality" "")).Trim().ToLowerInvariant()
+        complexity = ([string](Get-Prop $payload "complexity" "")).Trim().ToLowerInvariant()
+        background = (Get-Prop $payload "background" $null)
+        output_format = (Get-Prop $payload "output_format" $null)
+        output_compression = (Get-Prop $payload "output_compression" $null)
+    }
+    Apply-RequestCompatibility $options ([string](Get-Prop $payload "request_mode" $RequestMode))
+    if ($options.ContainsKey("output_compression")) { $options.output_compression = Get-RequestInt $options "output_compression" 100 0 100 "Output Compression" }
+    Add-OptionalImageFields $options $payload
+    return $options
 }
 
 function Compare-VersionText([string]$left, [string]$right) {
@@ -1796,6 +1891,7 @@ function New-MockResult($uiPayload, [string]$endpoint, $apiPayload, [datetime]$s
 function Invoke-JsonPost($url, $headers, [string]$body, [int]$timeoutSec) {
     $request = [System.Net.HttpWebRequest]::Create($url)
     $request.Method = "POST"
+    $request.AllowAutoRedirect = $false
     $request.ContentType = "application/json; charset=utf-8"
     $request.Accept = "application/json"
     $request.Timeout = $timeoutSec * 1000
@@ -1881,7 +1977,6 @@ function Invoke-Upstream($uiPayload, [string]$endpoint, $apiPayload, [string]$hi
         }
     }
     $base = Normalize-BaseUrl ([string](Get-Prop $uiPayload "base_url" $BaseUrl))
-    $key = ([string](Get-Prop $uiPayload "api_key" $ApiKey)).Trim()
 
     if ([string]::IsNullOrWhiteSpace($base)) {
         throw (New-HttpException 400 "Base URL 不能为空。")
@@ -1892,6 +1987,7 @@ function Invoke-Upstream($uiPayload, [string]$endpoint, $apiPayload, [string]$hi
         return New-MockResult $uiPayload $endpoint $apiPayload $started $requestId
     }
 
+    $key = Resolve-RequestApiKey $uiPayload $base
     if ([string]::IsNullOrWhiteSpace($key)) {
         throw (New-HttpException 400 "API Key 为空：请在 config.ini 填写 OPENAI_API_KEY，或在页面右上角临时输入。")
     }
@@ -1920,7 +2016,7 @@ function Invoke-Upstream($uiPayload, [string]$endpoint, $apiPayload, [string]$hi
         $elapsed = [int]((Get-Date) - $started).TotalMilliseconds
         $upstreamRequestId = ""
         try { $upstreamRequestId = [string]$response.Headers["x-request-id"] } catch {}
-        $images = Normalize-Images $parsed $apiPayload $historyPrefix
+        $images = Normalize-Images $parsed $apiPayload $historyPrefix $base
         Write-AppLog "info" "POST $endpoint completed request_id=$requestId status=$([int]$response.StatusCode) elapsed_ms=$elapsed images=$(@($images).Count)"
 
         $result = [ordered]@{
@@ -1978,6 +2074,7 @@ function Invoke-Upstream($uiPayload, [string]$endpoint, $apiPayload, [string]$hi
             $message = $statusDescription
         }
 
+        $message = $message.Replace($key, "[密钥已隐藏]")
         $elapsed = [int]((Get-Date) - $started).TotalMilliseconds
         $elapsedSec = [Math]::Round(($elapsed / 1000), 1)
         if ($status -eq 504 -and $elapsed -lt (($TimeoutSec * 1000) - 1000)) {
@@ -2015,23 +2112,12 @@ function Handle-ApiGenerate($payload) {
     $model = ([string](Get-Prop $payload "model" $DefaultModel)).Trim()
     if ([string]::IsNullOrWhiteSpace($model)) { $model = $DefaultModel }
     Assert-ImageSize $model ([string](Get-Prop $payload "size" ""))
-    Assert-ImageQuality $model ([string](Get-Prop $payload "quality" ""))
-    Assert-ImageComplexity $model ([string](Get-Prop $payload "complexity" ""))
-
     $pairs = @{
-        model = $model
         prompt = $prompt
         size = (Get-Prop $payload "size" $null)
         n = (Get-RequestInt $payload "n" 1 1 10 "N")
-        quality = ([string](Get-Prop $payload "quality" "")).Trim().ToLowerInvariant()
-        complexity = ([string](Get-Prop $payload "complexity" "")).Trim().ToLowerInvariant()
-        background = (Get-Prop $payload "background" $null)
-        output_format = (Get-Prop $payload "output_format" $null)
-        output_compression = $(if (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $payload "output_compression" ""))) { Get-RequestInt $payload "output_compression" 100 0 100 "Output Compression" } else { $null })
     }
-    $apiPayload = New-CompactHashtable $pairs
-    Add-OptionalImageFields $apiPayload $payload
-    Apply-RequestCompatibility $apiPayload ([string](Get-Prop $payload "request_mode" $RequestMode))
+    $apiPayload = New-CompactHashtable ($pairs + (Get-ImageRequestOptions $payload $model))
     return Invoke-TrackedImageRequest $payload "/v1/images/generations" $apiPayload "generate"
 }
 
@@ -2040,9 +2126,7 @@ function Handle-ApiEdit($payload) {
     $model = ([string](Get-Prop $payload "model" $DefaultModel)).Trim()
     if ([string]::IsNullOrWhiteSpace($model)) { $model = $DefaultModel }
     Assert-ImageSize $model ([string](Get-Prop $payload "size" ""))
-    Assert-ImageQuality $model ([string](Get-Prop $payload "quality" ""))
-    Assert-ImageComplexity $model ([string](Get-Prop $payload "complexity" ""))
-
+    $options = Get-ImageRequestOptions $payload $model
     $inputImages = New-Object System.Collections.ArrayList
     $imagesValue = Get-Prop $payload "images" $null
     if ($null -ne $imagesValue) {
@@ -2071,20 +2155,12 @@ function Handle-ApiEdit($payload) {
     }
 
     $pairs = @{
-        model = $model
         prompt = $prompt
         images = @($apiImages)
         size = (Get-Prop $payload "size" $null)
         n = $(if (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $payload "n" ""))) { Get-RequestInt $payload "n" 1 1 10 "N" } else { $null })
-        quality = ([string](Get-Prop $payload "quality" "")).Trim().ToLowerInvariant()
-        complexity = ([string](Get-Prop $payload "complexity" "")).Trim().ToLowerInvariant()
-        background = (Get-Prop $payload "background" $null)
-        output_format = (Get-Prop $payload "output_format" $null)
-        output_compression = $(if (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $payload "output_compression" ""))) { Get-RequestInt $payload "output_compression" 100 0 100 "Output Compression" } else { $null })
     }
-    $apiPayload = New-CompactHashtable $pairs
-    Add-OptionalImageFields $apiPayload $payload
-    Apply-RequestCompatibility $apiPayload ([string](Get-Prop $payload "request_mode" $RequestMode))
+    $apiPayload = New-CompactHashtable ($pairs + $options)
 
     $mask = ([string](Get-Prop $payload "mask" "")).Trim()
     if ($mask.Length -gt 0) {
@@ -2095,16 +2171,30 @@ function Handle-ApiEdit($payload) {
     return Invoke-TrackedImageRequest $payload "/v1/images/edits" $apiPayload "edit"
 }
 
+function Read-ImageModelCatalog([string]$json, [string]$currentModel) {
+    try { $catalog = ConvertFrom-Json -InputObject $json -ErrorAction Stop } catch { $catalog = $null }
+    if ($null -eq $catalog -or $catalog.data -isnot [array] -or $null -ne $catalog.error) {
+        throw (New-HttpException 502 "接口返回了内容，但不是有效的模型列表。请确认接口地址，而不是网站登录页。")
+    }
+    $models = [System.Collections.Generic.List[string]]::new()
+    $listed = $false
+    foreach ($row in $catalog.data) {
+        $id = $row.id
+        if ($id -isnot [string] -or $id -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$' -or $id -match 'sk-[A-Za-z0-9_-]{10,}') { continue }
+        if ($id -ceq $currentModel) { $listed = $true }
+        $isImage = $row.type -in @("image", "image_generation", "image-generation", "text-to-image") -or $id -match '(^|/)(gpt-image-|dall-e-)'
+        if ($isImage -and $models.Count -lt 200 -and -not $models.Contains($id)) { $models.Add($id) }
+    }
+    return [ordered]@{ image_models = $models.ToArray(); current_model_listed = $listed }
+}
+
 function Handle-ApiTest($payload) {
     $base = Normalize-BaseUrl ([string](Get-Prop $payload "base_url" $BaseUrl))
-    $key = ([string](Get-Prop $payload "api_key" $ApiKey)).Trim()
-    if ([string]::IsNullOrWhiteSpace($key) -and -not [string]::IsNullOrWhiteSpace($ApiKey)) {
-        $key = $ApiKey
-    }
     $requestMock = Get-Prop $payload "mock" $MockMode
     if (($requestMock -eq $true) -or ([string]$requestMock).Trim().ToLowerInvariant() -in @("1", "true", "yes", "on")) {
         return [ordered]@{ ok = $true; mock = $true; message = "Mock 模式已开启，跳过上游连接测试。"; config = (Get-ConfigSnapshot) }
     }
+    $key = Resolve-RequestApiKey $payload $base
     if ([string]::IsNullOrWhiteSpace($key)) {
         throw (New-HttpException 400 "API Key 为空，无法测试真实中转。")
     }
@@ -2118,24 +2208,39 @@ function Handle-ApiTest($payload) {
             "Authorization" = "Bearer $key"
             "Accept" = "application/json"
             "X-Client-Request-Id" = $requestId
-        } -TimeoutSec ([Math]::Min(30, $TimeoutSec)) -UseBasicParsing
+        } -TimeoutSec ([Math]::Min(30, $TimeoutSec)) -UseBasicParsing -MaximumRedirection 0 -ErrorAction Stop
+        if ([int]$response.StatusCode -ne 200) { throw (New-HttpException 502 "接口未直接返回模型列表，请检查接口地址。") }
+        $currentModel = ([string](Get-Prop $payload "model" $DefaultModel)).Trim()
+        $catalog = Read-ImageModelCatalog ([string]$response.Content) $currentModel
+        $message = if ($catalog.image_models.Count) { "连接成功，接口列出了 $($catalog.image_models.Count) 个图片模型。" } else { "连接成功，列表中没有识别到图片模型。仍可手动填写服务商提供的模型名称。" }
         return [ordered]@{
             ok = $true
             status = [int]$response.StatusCode
-            message = "连接测试成功。"
+            message = $message
+            image_models = $catalog.image_models
+            current_model_listed = $catalog.current_model_listed
             request_id = $requestId
             url = $url
         }
     } catch {
-        $message = $_.Exception.Message
+        $message = "无法读取接口的模型列表，请检查网络和接口地址。"
         $status = 502
         try {
-            if ($null -ne $_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
+            if ($null -ne $_.Exception.Response) {
+                $status = [int]$_.Exception.Response.StatusCode
+                $message = switch ($status) {
+                    401 { "密钥未通过验证，请检查后重新填写。" }
+                    403 { "服务商拒绝访问模型列表，请检查密钥权限。" }
+                    404 { "此接口未开放模型列表，仍可手动填写模型名称。" }
+                    429 { "查询过于频繁，请稍后再试。" }
+                    default { "无法读取模型列表（HTTP $status），请确认接口地址或稍后再试。" }
+                }
+            } elseif ($_.Exception.Data["Status"]) { $message = $_.Exception.Message }
         } catch {}
         return [ordered]@{
             ok = $false
             status = $status
-            message = "连接测试失败：$message。注意：部分中转可能不开放 /v1/models，但图片接口仍可能可用。"
+            message = $message
             request_id = $requestId
             url = $url
         }
@@ -2145,7 +2250,7 @@ function Handle-ApiTest($payload) {
 $BaseUrlRaw = ConfigValue "OPENAI_BASE_URL" "https://www.chichiapi.cn/"
 $BaseUrl = Normalize-BaseUrl $BaseUrlRaw
 $ApiKey = ConfigValue "OPENAI_API_KEY" ""
-$DefaultModel = ConfigValue "OPENAI_IMAGE_MODEL" "gpt-image-2.6-flare"
+$DefaultModel = ConfigValue "OPENAI_IMAGE_MODEL" (Get-InitialImageModel $BaseUrl)
 $RequestMode = (ConfigValue "IMAGEBOT_REQUEST_MODE" "auto").Trim().ToLowerInvariant()
 if ($RequestMode -notin @("auto", "basic", "full")) { $RequestMode = "auto" }
 $HostName = ConfigValue "IMAGE_WEBUI_HOST" "127.0.0.1"

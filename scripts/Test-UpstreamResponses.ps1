@@ -71,6 +71,31 @@ $compatibilityOutput = @(Apply-RequestCompatibility $basicPayload "basic")
 Assert-True ($compatibilityOutput.Count -eq 0 -and $basicPayload.Count -eq 2) "basic mode polluted the response or retained optional fields"
 Assert-True ((To-JsonText @()) -eq '[]') "empty array was not serialized as an array"
 Assert-True ((To-JsonText @('one')) -eq '["one"]') "single-item array was not serialized as an array"
+$catalogJson = '{"data":[{"id":"gpt-image-2-super"},{"id":"gpt-image-2.6-super"},{"id":"gpt-image-2-super"},{"id":"text-only"},{"id":"provider/custom","type":"image"},{"id":"bad id","type":"image"}]}'
+$catalog = Read-ImageModelCatalog $catalogJson "gpt-image-2.6-super"
+Assert-True ($catalog.current_model_listed -and ($catalog.image_models -join ',') -ceq "gpt-image-2-super,gpt-image-2.6-super,provider/custom") "model catalog did not filter and deduplicate image ids"
+Assert-True (-not (Read-ImageModelCatalog $catalogJson "gpt-image-2.6-flare").current_model_listed) "unlisted model reported as available"
+Assert-True ((To-JsonText (Read-ImageModelCatalog '{"data":[{"id":"gpt-image-2-super"}]}' 'x')) -match '"image_models":\["gpt-image-2-super"\]') "single model was not an array"
+Assert-True ((To-JsonText (Read-ImageModelCatalog '{"data":[]}' 'x')) -match '"image_models":\[\]') "empty model list was not an array"
+foreach ($invalid in @('<html>Login</html>', '{}', '{"data":"unexpected"}', '{"data":{},"error":"denied"}')) {
+    Assert-Throws { Read-ImageModelCatalog $invalid "x" } "invalid catalog was reported as connected"
+}
+foreach ($model in @("gpt-image-2.6-super", "gpt-image-2-super")) {
+    $caps = Get-ImageModelCapabilities $model
+    Assert-True ($caps.known -and $caps.prefer_basic -and -not $caps.supports_complexity) "unexpected provider alias capabilities: $model"
+    $p = @{ model = $model; prompt = 'test'; size = '1024x1024'; n = 1; quality = 'auto'; background = 'opaque'; output_format = 'png' }
+    $full = $p.Clone()
+    Apply-RequestCompatibility $p 'auto'
+    Apply-RequestCompatibility $full 'full'
+    Assert-True ($p.Count -eq 4 -and $full.Count -eq 7) "provider alias compatibility did not honor request mode"
+    $stale = Get-ImageRequestOptions @{ request_mode='auto'; quality='max'; complexity='medium'; output_compression='stale' } $model
+    Assert-True ($stale.Count -eq 1 -and $stale.model -eq $model) "discarded fields from an older draft were validated or sent"
+}
+Assert-True (Test-ProviderImageUrl "https://image.cjyyswq.com/results/test.png" "https://www.chichiapi.cn") "provider CDN not recognized"
+foreach ($address in @('https://image.cjyyswq.com.other.test/a', 'https://other.test/a', 'http://image.cjyyswq.com/a', 'https://image.cjyyswq.com:8443/a', 'https://user@image.cjyyswq.com/a')) {
+    Assert-True (-not (Test-ProviderImageUrl $address "https://www.chichiapi.cn")) "unexpected download target accepted"
+}
+Assert-True (-not (Test-ProviderImageUrl "https://image.cjyyswq.com/a" "https://other.test")) "unrelated provider triggered a remote save"
 $oldCapabilities = To-JsonText (Get-ImageModelCapabilities "gpt-image-2")
 Assert-True ($oldCapabilities -match '"complexities":\[\]') "unsupported complexities must serialize as an empty array"
 
@@ -139,7 +164,8 @@ try {
     try {
         [Environment]::SetEnvironmentVariable("OPENAI_IMAGE_MODEL", $null)
         Apply-RuntimeConfigFromFile
-        Assert-True ($script:DefaultModel -eq 'gpt-image-2.6-flare') "new configuration did not default to Image 2.6 Flare"
+        Assert-True ($script:DefaultModel -eq 'gpt-image-2.6-super') "new provider configuration did not default to Image 2.6 Super"
+        Assert-True ((Get-InitialImageModel "https://other.test") -eq 'gpt-image-2.6-flare') "a custom provider inherited the relay-specific default"
     } finally {
         [Environment]::SetEnvironmentVariable("OPENAI_IMAGE_MODEL", $savedModelEnvironment)
     }
@@ -149,7 +175,7 @@ try {
         Apply-RuntimeConfigFromFile
         $snapshot = Get-ConfigSnapshot
         Assert-True ($snapshot.model -eq $configuredModel) "existing configured model was overwritten"
-        Assert-True ($snapshot.model_presets[0] -eq 'gpt-image-2.6-flare' -and $snapshot.model_presets[1] -eq 'gpt-image-2.6-sunburst') "Image 2.6 presets were not first"
+        Assert-True ($snapshot.model_presets[0] -eq 'gpt-image-2.6-super' -and $snapshot.model_presets[1] -eq 'gpt-image-2-super') "Super presets were not first"
         Assert-True ($snapshot.model_presets -contains 'customer-image-model') "custom model preset was removed"
         Assert-True ($null -ne $snapshot.model_capabilities[$configuredModel]) "configured model capabilities were omitted"
         Assert-True ((Get-FileHash -LiteralPath $script:ConfigPath -Algorithm SHA256).Hash -eq $configHash) "loading configuration changed its file"
@@ -172,6 +198,30 @@ try {
     $mockEdit = Handle-ApiEdit @{ prompt = 'Continue edit'; model = 'gpt-image-2.6-sunburst'; size = '1024x1024'; complexity = 'medium'; quality = 'max'; images = @($mockGeneration.images[0].src); mock = $true; request_id = 'test-png-edit'; parent_request_id = 'test-png-generation' }
     Assert-True ($mockEdit.request.complexity -eq 'medium' -and $mockEdit.request.quality -eq 'max' -and $mockEdit.revision -eq 2) "mock PNG cannot continue through an Image 2.6 edit"
     Assert-True ((Get-HistoryRecordByRequestId 'test-png-edit').complexity -eq 'medium') "edit complexity was not persisted"
+
+    $superEdit = Handle-ApiEdit @{ prompt = 'Super edit'; model = 'gpt-image-2.6-super'; images = @($mockGeneration.images[0].src); quality = 'auto'; mock = $true; request_id = 'super-edit-123'; request_mode = 'auto'; parent_request_id = 'test-png-generation' }
+    Assert-True ($superEdit.endpoint -eq '/v1/images/edits' -and $superEdit.revision -eq 2 -and $superEdit.images.Count -eq 1 -and $superEdit.request.images.Count -eq 1 -and -not $superEdit.request.ContainsKey('quality')) "Super edit lost input or sent advanced parameters"
+    Assert-True ([string]::IsNullOrEmpty((Get-HistoryRecordByRequestId 'super-edit-123').quality)) "history included a parameter that was not sent"
+    $script:ApiKey = 'test-only-key'
+    Assert-True ((Resolve-RequestApiKey @{api_key=''} $BaseUrl) -eq $script:ApiKey) "blank form field lost the saved key"
+    Assert-Throws { Resolve-RequestApiKey @{} "https://other.test" } "saved key was reused for a different URL"
+    Assert-True ((Resolve-RequestApiKey @{api_key='replacement'} "https://other.test") -eq 'replacement') "explicit replacement key was rejected"
+    & {
+        function Invoke-WebRequest { return @{ StatusCode = 200; Content = $catalogJson } }
+        $test = Handle-ApiTest @{ api_key = ''; model = 'gpt-image-2-super'; mock = $false }
+        Assert-True ($test.ok -and $test.current_model_listed -and $test.image_models.Count -eq 3) "connection test lost model catalog"
+        Assert-True ((To-JsonText $test) -notmatch 'test-only-key') "key was returned by connection test"
+    }
+    & {
+        function Save-ProviderImage { return @{ local_url='/outputs/sample.jpg'; filename='sample.jpg'; mime_type='image/jpeg'; bytes=128 } }
+        $remote = @{ data = @(@{url = 'https://image.cjyyswq.com/test'}) }
+        $saved = @(Normalize-Images $remote @{} 'generate' 'https://www.chichiapi.cn')
+        Assert-True ($saved.Count -eq 1 -and $saved[0].saved -and $saved[0].mime_type -eq 'image/jpeg') "downloaded image metadata incorrect"
+        Assert-True ((Compact-HistoryImages $saved).src -eq '/outputs/sample.jpg') "history did not keep a local URL"
+        function Save-ProviderImage { throw 'download failed' }
+        $fallback = @(Normalize-Images $remote @{} 'generate' 'https://www.chichiapi.cn')
+        Assert-True (-not $fallback[0].saved -and $fallback[0].src -eq $remote.data[0].url) "failed download discarded an existing generation"
+    }
 
     $script:UpstreamCalls = 0
     function Invoke-JsonPost($url, $headers, [string]$body, [int]$timeoutSec) {

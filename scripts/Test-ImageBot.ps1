@@ -165,7 +165,7 @@ IMAGE_WEBUI_MOCK=1
     $config = Invoke-RestMethod -Uri "$baseUrl/api/config" -Method Get -TimeoutSec 5
     Assert-True $config.mock "mock mode is not active"
     Assert-True $config.has_api_key "test customer key was not loaded"
-    Assert-True ($config.model_presets[0] -eq "gpt-image-2.6-flare" -and $config.model_presets[1] -eq "gpt-image-2.6-sunburst") "Image 2.6 presets were not first"
+    Assert-True ($config.model_presets[0] -eq "gpt-image-2.6-super" -and $config.model_presets[1] -eq "gpt-image-2-super") "Super presets were not first"
     foreach ($model in @('gpt-image-2.6-flare', 'gpt-image-2.6-sunburst')) {
         $caps = $config.model_capabilities.$model
         Assert-True ($caps.supports_complexity -and $caps.default_complexity -eq 'high') "$model complexity capabilities are incorrect"

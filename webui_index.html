@@ -471,6 +471,7 @@ OR PERFORMANCE OF THIS SOFTWARE. -->
         </div>
       </details>
       <div class="connection-status hidden" id="wizardConnectionStatus" role="status"></div>
+      <label class="field hidden" id="wizardModelsField"><span>接口列出的图片模型</span><select id="wizardModels"></select></label>
     </div>
     <div class="wizard-actions">
       <button class="btn primary" id="wizardSaveBtn">保存并开始</button>
@@ -519,6 +520,7 @@ OR PERFORMANCE OF THIS SOFTWARE. -->
       <div class="field"><label for="apiKey">接口密钥</label><div class="secret-field"><input id="apiKey" type="password" placeholder="保留已保存的密钥" autocomplete="off" /><button class="icon-btn" id="toggleKeyBtn" aria-label="显示密钥" title="显示密钥" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg></button></div><small class="field-help">只保存在你的电脑上。留空可保留现有密钥。</small></div>
       <div class="admin-actions"><button class="btn" id="testBtn">测试连接</button></div>
       <div class="connection-status" id="connectionStatus" role="status">正在读取配置...</div>
+      <label class="field hidden" id="connectionModelsField"><span>接口列出的图片模型</span><select id="connectionModels"></select></label>
       <div class="settings-group">
         <div class="field-row">
           <label class="field"><span>等待上限（秒）</span><input id="timeoutSecInput" type="number" min="10" max="1800" value="240" /></label>
@@ -606,10 +608,14 @@ const state = {
   settingsTab: "image",
   focusReturn: {},
   viewer: null,
+  catalog: null,
+  wizardCatalog: null,
+  connectionRevision: 0,
+  wizardRevision: 0,
   nextBatchId: 1
 };
 
-const MODEL_PRESETS = ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2"];
+const MODEL_PRESETS = ["gpt-image-2.6-super", "gpt-image-2-super", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2"];
 const DRAFT_KEY = "imagebot-draft-v2";
 const THEME_KEY = "imagebot-theme";
 const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
@@ -672,7 +678,7 @@ async function runAction(ids, action, label = "") {
   state.operationBusy = true;
   const buttons = ids.map(qs);
   const before = buttons.map(button => ({ html: button.innerHTML, disabled: button.disabled }));
-  buttons.forEach(button => { button.disabled = true; button.setAttribute("aria-busy", "true"); if (label) button.textContent = label; });
+  buttons.forEach((button, index) => { button.disabled = true; button.setAttribute("aria-busy", "true"); if (label && index === 0) button.textContent = label; });
   try { await action(); } catch (error) { showToast(error.message || String(error)); }
   finally {
     state.operationBusy = false;
@@ -752,17 +758,18 @@ function scrollBottom() {
 
 function humanError(message) {
   const text = String(message || "");
+  if (/原来保存的密钥|模型列表|密钥未通过验证/.test(text)) return text;
   if (/已停止等待/i.test(text)) return "已停止在页面中等待。接口可能仍在后台处理这次请求，请稍后查看最近生成，暂时不要重复提交。";
   if (/401|invalid.*key|incorrect.*key|API Key|接口密钥/i.test(text)) return "接口密钥不可用。请打开设置，重新填写接口密钥后点击“测试连接”。";
   if (/403|forbidden/i.test(text)) return "接口拒绝了这次请求。请检查接口密钥权限、账户余额或接口地址。";
   if (/429|too many|rate limit|频繁|限流/i.test(text)) return "请求过于频繁，接口暂时限流。请等待一会儿再试，避免连续点击生成。";
   if (/413|too large|过大|超过.*MB/i.test(text)) return "上传图片太大。请压缩图片、减少参考图数量后重试。";
-  if (/model|模型/i.test(text)) return "当前接口不支持这个模型。请在高级设置中检查模型名称。\n\n详细信息：" + text;
   if (/504|Gateway Timeout/i.test(text)) return "接口网关等待超时。图片可能需要更久才能生成，请联系接口提供方把网关或 CDN 超时提高到 240 秒以上。\n\n详细信息：" + text;
   if (/abort|timeout|超时/i.test(text)) return "图片生成等待超时。请检查网络，或确认接口网关的等待时间已设置为 240 秒以上。\n\n详细信息：" + text;
   if (/Failed to fetch|连接.*失败|无法连接|actively refused/i.test(text)) return "无法连接到接口。请检查网络和接口地址，然后在设置中点击“测试连接”。";
   if (/非 JSON/i.test(text)) return "接口返回了无法识别的内容，可能是网关错误页面。请稍后重试或检查接口地址。\n\n详细信息：" + text;
   if (/上次请求结果未确认|结果状态未知|仍在处理中|没有重复提交/i.test(text)) return "这次请求的结果还没有确认。为了避免重复扣费，工具暂时没有重新提交；请刷新后查看最近生成。";
+  if (/model.not.found|unknown.model|unsupported.model|model.{0,30}(?:not (?:found|available|supported)|does not exist)|模型.{0,12}(?:不存在|不可用)/i.test(text)) return "这个模型可能尚未开放。请在「设置 → 连接」中测试连接，再选择接口列出的图片模型。\n\n详细信息：" + text;
   return text || "生成失败，请检查设置后重试。";
 }
 
@@ -807,6 +814,7 @@ function openWizard(force = false) {
   if (!force && state.wizardDismissed) return;
   if (!qs("setupWizard").classList.contains("hidden")) return;
   syncWizardFromSettings();
+  clearCatalog(true);
   state.focusReturn.wizard = document.activeElement;
   qs("setupWizard").classList.remove("hidden");
   updateScrim();
@@ -830,10 +838,16 @@ async function wizardSave(mock = false) {
     qs("wizardApiKey").focus();
     return;
   }
+  clearCatalog(false);
   applyWizardToSettings(mock);
   try {
     qs("wizardSaveBtn").textContent = "保存中";
     await saveConfig(true);
+    if (!mock && state.wizardCatalog && state.wizardCatalog.ok) {
+      state.catalog = state.wizardCatalog;
+      refreshModelLists();
+      renderConfig();
+    }
     closeWizard();
     qs("wizardApiKey").value = "";
     qs("promptInput").focus();
@@ -844,13 +858,14 @@ async function wizardSave(mock = false) {
 }
 
 function optionPayload() {
+  const basic = basicImageOptions();
   return compact({
     size: qs("sizeInput").value,
     n: Number(qs("countInput").value || 1),
-    quality: qs("qualityInput").value,
-    background: qs("backgroundInput").value,
-    output_format: qs("outputFormatInput").value,
-    complexity: modelCapabilities().supports_complexity ? qs("complexityInput").value : ""
+    quality: basic ? "" : qs("qualityInput").value,
+    background: basic ? "" : qs("backgroundInput").value,
+    output_format: basic ? "" : qs("outputFormatInput").value,
+    complexity: !basic && modelCapabilities().supports_complexity ? qs("complexityInput").value : ""
   });
 }
 
@@ -871,10 +886,12 @@ function modelCapabilities(model = qs("model").value) {
   const configured = state.config && state.config.model_capabilities && state.config.model_capabilities[name];
   if (configured) return configured;
   const complexity = /^gpt-image-2\.6-(flare|sunburst)$/.test(name);
+  const preferBasic = name === "gpt-image-2.6-super" || name === "gpt-image-2-super";
   const modern = complexity || /^gpt-image-2\.5-(flare|sunburst)(-\d{4}-\d{2}-\d{2})?$/.test(name);
-  const known = modern || /^gpt-image-2(-\d{4}-\d{2}-\d{2})?$/.test(name) || /^gpt-image-1(\.5|-mini)?(-\d{4}-\d{2}-\d{2})?$/.test(name);
+  const known = preferBasic || modern || /^gpt-image-2(-\d{4}-\d{2}-\d{2})?$/.test(name) || /^gpt-image-1(\.5|-mini)?(-\d{4}-\d{2}-\d{2})?$/.test(name);
   return {
     known,
+    prefer_basic: preferBasic,
     qualities: modern || !known ? ["auto", "low", "medium", "high", "xhigh", "max"] : ["auto", "low", "medium", "high"],
     supports_complexity: complexity,
     complexities: complexity ? ["low", "medium", "high"] : [],
@@ -884,8 +901,16 @@ function modelCapabilities(model = qs("model").value) {
   };
 }
 
+function basicImageOptions(caps = modelCapabilities()) {
+  const mode = qs("requestMode").value;
+  return mode === "basic" || (mode === "auto" && Boolean(caps.prefer_basic));
+}
+
 function renderModelCapabilities() {
   const caps = modelCapabilities();
+  const basic = basicImageOptions(caps);
+  qs("qualityInput").closest(".field-row").classList.toggle("hidden", basic);
+  qs("backgroundInput").closest(".field-row").classList.toggle("hidden", basic);
   for (const option of qs("qualityInput").options) {
     option.disabled = caps.known && !caps.qualities.includes(option.value);
   }
@@ -898,8 +923,7 @@ function renderModelCapabilities() {
   for (const option of qs("complexityInput").options) {
     option.disabled = Boolean(option.value && !(caps.complexities || []).includes(option.value));
   }
-  const model = qs("model").value.trim();
-  qs("modelHelp").textContent = caps.supports_complexity ? "Image 2.6 · 支持画面复杂度" : caps.known ? "使用所选模型生成或编辑图片" : "可用参数以你的接口服务商为准";
+  qs("modelHelp").textContent = basic ? "使用基础参数，画质和格式由接口决定。" : caps.supports_complexity ? "Image 2.6 · 支持画面复杂度" : caps.prefer_basic ? "Super 为服务商型号，高级参数以接口支持情况为准。" : caps.known ? "使用所选模型生成或编辑图片" : "可用参数以你的接口服务商为准";
 }
 
 function validateImageSize(model, size) {
@@ -930,7 +954,7 @@ function confirmGenerationCost(request) {
   const key = `${model}|${count}|${request.options.size || "auto"}|${quality}`;
   if (!sessionStorage.getItem(onceKey)) {
     const detail = isHigherCost
-      ? `本次为 ${model}，${count} 张，${request.options.size || "auto"}，${qualityLabel(quality)}清晰度。\n\n高张数、高分辨率或高质量可能增加等待时间和费用。`
+    ? `本次为 ${model}，${count} 张，${request.options.size || "auto"}，${qualityLabel(quality)}清晰度。\n\n多张、高分辨率或高质量可能增加等待时间和费用。`
       : "图片生成可能产生接口费用。";
     if (!confirm(`${detail}\n实际金额由你的接口服务商决定，继续前请确认你了解自己的费率。`)) return false;
     sessionStorage.setItem(onceKey, "confirmed");
@@ -947,12 +971,13 @@ function confirmGenerationCost(request) {
 function renderOptionSummary() {
   renderModelCapabilities();
   const count = Number(qs("countInput").value || 1);
-  qs("composerConfigSummary").textContent = `${count} 张 · ${qualityLabel(qs("qualityInput").value)}`;
+  const quality = basicImageOptions() ? "接口默认" : qualityLabel(qs("qualityInput").value);
+  qs("composerConfigSummary").textContent = `${count} 张 · ${quality}`;
   for (const button of document.querySelectorAll(".size-preset")) {
     button.classList.toggle("active", button.dataset.size === qs("sizeInput").value.trim());
     button.setAttribute("aria-pressed", String(button.dataset.size === qs("sizeInput").value.trim()));
   }
-  qs("composerConfigSummary").title = `${qs("sizeInput").value} · ${count} 张 · ${qualityLabel(qs("qualityInput").value)}`;
+  qs("composerConfigSummary").title = `${qs("sizeInput").value} · ${count} 张 · ${quality}`;
 }
 
 function applyHistoryOptions(item) {
@@ -973,7 +998,8 @@ function syncModelPreset(model) {
 }
 
 function renderQuickModel(model = qs("model").value.trim()) {
-  const presets = Array.from(qs("modelPreset").options).map(option => option.value).filter(Boolean);
+  const found = state.catalog && state.catalog.image_models || [];
+  const presets = found.length ? [...found] : Array.from(qs("modelPreset").options).map(option => option.value).filter(Boolean);
   if (model && !presets.includes(model)) presets.unshift(model);
   qs("quickModel").innerHTML = presets.map(value => `<option value="${attr(value)}">${esc(modelPresetLabel(value))}</option>`).join("") + '<option value="__custom__">自定义模型...</option>';
   qs("quickModel").value = model;
@@ -981,6 +1007,8 @@ function renderQuickModel(model = qs("model").value.trim()) {
 
 function modelPresetLabel(model) {
   const labels = {
+    "gpt-image-2.6-super": "Image 2.6 Super",
+    "gpt-image-2-super": "Image 2 Super",
     "gpt-image-2.6-flare": "Image 2.6 Flare",
     "gpt-image-2.6-sunburst": "Image 2.6 Sunburst",
     "gpt-image-2.5-flare": "GPT Image 2.5 Flare · 日常生图",
@@ -989,7 +1017,61 @@ function modelPresetLabel(model) {
     "gpt-image-2.5-sunburst-2026-09-08": "GPT Image 2.5 Sunburst · 固定版本",
     "gpt-image-2": "GPT Image 2"
   };
-  return labels[model] || model;
+  return Object.prototype.hasOwnProperty.call(labels, model) ? labels[model] : model;
+}
+
+function refreshModelLists() {
+  const found = state.catalog && state.catalog.image_models || [];
+  const presets = [...new Set([...(state.config && state.config.model_presets || []), ...MODEL_PRESETS])];
+  const select = qs("modelPreset");
+  select.replaceChildren(new Option("自定义模型", ""));
+  for (const [label, ids] of [["接口列出的型号", found], ["其他预设", presets.filter(id => !found.includes(id))]]) {
+    const group = found.length ? document.createElement("optgroup") : select;
+    if (group !== select) group.label = label;
+    for (const id of ids) group.append(new Option(modelPresetLabel(id), id));
+    if (group !== select && ids.length) select.append(group);
+  }
+  syncModelPreset(qs("model").value.trim());
+}
+
+function renderCatalog(wizard) {
+  const catalog = wizard ? state.wizardCatalog : state.catalog;
+  const models = catalog && catalog.image_models || [];
+  qs(wizard ? "wizardModelsField" : "connectionModelsField").classList.toggle("hidden", !models.length);
+  const message = qs(wizard ? "wizardConnectionStatus" : "connectionStatus");
+  if (!catalog) {
+    if (wizard) message.classList.add("hidden");
+    return;
+  }
+  const current = qs(wizard ? "wizardModel" : "model").value.trim();
+  const listed = models.includes(current) || (current === catalog.checkedModel && catalog.current_model_listed);
+  const missing = catalog.ok && !catalog.mock && !listed;
+  message.className = catalog.ok && !missing ? "connection-status ok" : "connection-status";
+  message.textContent = catalog.message + (missing && models.length ? " 当前型号不在列表中，可在下方选择；不会自动切换。" : "");
+  const select = qs(wizard ? "wizardModels" : "connectionModels");
+  select.replaceChildren(new Option("选择接口型号…", ""), ...models.map(id => new Option(modelPresetLabel(id), id)));
+  select.value = models.includes(current) ? current : "";
+}
+
+function clearCatalog(wizard) {
+  if (wizard) { state.wizardRevision++; state.wizardCatalog = null; }
+  else { state.connectionRevision++; state.catalog = null; refreshModelLists(); }
+  renderCatalog(wizard);
+}
+
+async function testConnection(wizard) {
+  const revision = wizard ? state.wizardRevision : state.connectionRevision;
+  const currentRevision = () => wizard ? state.wizardRevision : state.connectionRevision;
+  const payload = wizard ? {base_url: qs("wizardBaseUrl").value.trim(), api_key: qs("wizardApiKey").value.trim(), model: qs("wizardModel").value.trim(), mock: false} : commonPayload();
+  let result;
+  try { result = await requestJSON("/api/test", payload); }
+  catch (error) { result = {ok: false, message: error.message || "无法读取接口模型列表。"}; }
+  if (revision !== currentRevision()) return;
+  const catalog = {ok: Boolean(result.ok), mock: Boolean(result.mock), message: result.message, image_models: arr(result.image_models), current_model_listed: Boolean(result.current_model_listed), checkedModel: payload.model};
+  if (wizard) state.wizardCatalog = catalog;
+  else { state.catalog = catalog; refreshModelLists(); }
+  if (!wizard) renderConfig();
+  else renderCatalog(true);
 }
 
 function addMessage(role, html) {
@@ -1177,6 +1259,7 @@ function imageResult(images, meta = {}) {
         const src = item.local_url || item.src || "";
         return `<div class="image-card">
           <button class="image-preview" onclick="openImageViewer('${batchId}',${index},this)" aria-label="查看生成图片 ${index + 1}"><img src="${attr(src)}" alt="生成结果 ${index + 1}" loading="lazy" onload="scrollBottom()"></button>
+          ${!item.local_url && /^https?:\/\//i.test(src) ? '<small class="field-help">仅保留了网上的图片链接，请及时下载。</small>' : ""}
           <div class="image-actions">
             <button onclick="downloadImage('${batchId}',${index})">${icon("download")}下载</button>
             <button onclick="runActionForImage(this, '${batchId}', ${index})">${icon("edit")}继续修改</button>
@@ -1437,10 +1520,12 @@ function renderConfig() {
   if (!cfg) return;
   const tempKey = qs("apiKey").value.trim();
   const mock = qs("mockMode").value === "1";
-  const hasKey = Boolean(cfg.has_api_key || tempKey || mock);
+  const normalizedBase = qs("baseUrl").value.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
+  const sameBase = normalizedBase === cfg.base_url;
+  const hasKey = Boolean((cfg.has_api_key && sameBase) || tempKey || mock);
   const dirty = configDirty();
-  const statusText = state.busy ? "正在生成" : mock ? "演示模式" : hasKey ? (dirty ? "配置未保存" : "接口已配置") : "待配置";
-  const dotClass = state.busy ? "warn" : mock ? "warn" : hasKey ? "" : "bad";
+  const statusText = state.busy ? "正在生成" : mock ? "演示模式" : hasKey ? (dirty ? "配置未保存" : state.catalog ? (state.catalog.ok ? "连接已测试" : "连接未通过") : "接口已配置") : "待配置";
+  const dotClass = state.busy || mock ? "warn" : !hasKey || (state.catalog && !state.catalog.ok) ? "bad" : "";
   const base = qs("baseUrl").value || cfg.base_url || "";
   const model = qs("model").value || cfg.model || "";
   qs("keyStatus").innerHTML = `<span class="dot ${dotClass}"></span><span>${statusText}</span>`;
@@ -1453,7 +1538,8 @@ function renderConfig() {
     ? "当前使用演示模式，不消耗接口额度。"
     : hasKey
       ? (dirty ? "配置有未保存的修改。" : "接口已配置，尚未测试连接。")
-      : "还没有接口密钥，请填写后保存并测试连接。";
+      : (!sameBase && cfg.has_api_key ? "接口地址已更换，请填写此地址的密钥。" : "还没有接口密钥，请填写后保存并测试连接。");
+  renderCatalog(false);
   qs("setupNotice").classList.toggle("hidden", hasKey);
   qs("settingsSaveStatus").textContent = dirty ? "连接或模型有未保存的修改" : "图片参数自动保留";
   qs("saveConfigBtn").title = "保存接口、模型和等待设置";
@@ -1471,9 +1557,7 @@ async function loadConfig() {
     qs("model").value = cfg.model || qs("model").value;
     qs("timeoutSecInput").value = state.timeoutSec;
     qs("mockMode").value = cfg.mock ? "1" : "0";
-    const presets = [...new Set([...MODEL_PRESETS.slice(0, 2), ...arr(cfg.model_presets), ...MODEL_PRESETS])];
-    qs("modelPreset").innerHTML = `<option value="">自定义模型</option>${presets.map(item => `<option value="${attr(item)}">${esc(modelPresetLabel(item))}</option>`).join("")}`;
-    syncModelPreset(qs("model").value);
+    refreshModelLists();
     qs("requestMode").value = cfg.request_mode || "auto";
     renderConfig();
     renderOptionSummary();
@@ -2336,16 +2420,21 @@ qs("wizardTestBtn").addEventListener("click", () => runAction(["wizardTestBtn", 
     qs("wizardApiKey").focus();
     return;
   }
-  applyWizardToSettings(false);
-  try {
-    const body = await requestJSON("/api/test", commonPayload());
-    qs("wizardConnectionStatus").className = "connection-status ok";
-    qs("wizardConnectionStatus").textContent = body.message || "连接成功，可以保存配置。";
-  } catch (error) {
-    qs("wizardConnectionStatus").className = "connection-status";
-    qs("wizardConnectionStatus").textContent = humanError(error.message || String(error));
-  }
-}));
+  await testConnection(true);
+}, "读取中…"));
+for (const id of ["wizardBaseUrl", "wizardApiKey"]) qs(id).addEventListener("input", () => clearCatalog(true));
+qs("wizardModel").addEventListener("input", () => renderCatalog(true));
+qs("wizardModels").addEventListener("change", () => {
+  if (qs("wizardModels").value) qs("wizardModel").value = qs("wizardModels").value;
+  renderCatalog(true);
+});
+qs("connectionModels").addEventListener("change", () => {
+  if (qs("connectionModels").value) qs("model").value = qs("connectionModels").value;
+  syncModelPreset(qs("model").value);
+  renderOptionSummary();
+  renderConfig();
+  saveDraft();
+});
 qs("menuBtn").addEventListener("click", () => qs("sidebar").classList.contains("open") ? closeSidebar() : openSidebar());
 qs("scrim").addEventListener("click", () => { if (closeDrawer()) closeSidebar(); });
 document.addEventListener("keydown", event => {
@@ -2423,17 +2512,7 @@ qs("diagnoseBtn").addEventListener("click", () => runAction(["diagnoseBtn"], dia
 qs("updateBtn").addEventListener("click", () => { if (!state.busy) handleUpdateClick(); });
 qs("rollbackBtn").addEventListener("click", () => { if (!state.busy) void rollbackUpdate(); });
 qs("sideUpdateBtn").addEventListener("click", () => { openDrawer("updates"); if (!state.busy) handleUpdateClick(); });
-qs("testBtn").addEventListener("click", () => runAction(["testBtn", "saveConfigBtn"], async () => {
-  try {
-    const body = await requestJSON("/api/test", commonPayload());
-    qs("connectionStatus").className = "connection-status ok";
-    qs("connectionStatus").textContent = body.message || "连接测试通过。";
-    showToast(body.message || "连接测试通过");
-  } catch (error) {
-    qs("connectionStatus").className = "connection-status";
-    qs("connectionStatus").textContent = humanError(error.message || String(error));
-  }
-}));
+qs("testBtn").addEventListener("click", () => runAction(["testBtn", "saveConfigBtn"], () => testConnection(false), "读取中…"));
 qs("copyDiagBtn").addEventListener("click", async () => {
   if (!state.lastDiagnostics) { showToast("请先检查问题，再复制诊断。"); return; }
   await copyText(JSON.stringify(state.lastDiagnostics, null, 2));
@@ -2459,6 +2538,7 @@ for (const button of document.querySelectorAll(".size-preset")) button.addEventL
 });
 for (const id of ["baseUrl", "apiKey", "model", "timeoutSecInput", "mockMode", "sizeInput", "countInput", "qualityInput", "complexityInput", "backgroundInput", "outputFormatInput", "requestMode"]) {
   qs(id).addEventListener("input", () => {
+    if (["baseUrl", "apiKey", "mockMode"].includes(id)) clearCatalog(false);
     if (id === "model") {
       const model = qs("model").value.trim();
       qs("modelPreset").value = Array.from(qs("modelPreset").options).some(option => option.value === model) ? model : "";
