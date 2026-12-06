@@ -228,6 +228,20 @@ IMAGE_WEBUI_MOCK=1
     Assert-True ($generation.request.model -eq 'gpt-image-2.6-flare' -and $generation.request.complexity -eq 'medium' -and $generation.request.quality -eq 'max') "Image 2.6 generation parameters were not forwarded"
     $generationHistory = Invoke-RestMethod -Uri "$baseUrl/api/requests/test-request-id-001" -Method Get -TimeoutSec 5
     Assert-True ($generationHistory.request.complexity -eq 'medium') "generation complexity was not stored in history"
+    $restoreUrl = "$baseUrl/api/history/test-request-id-001/images/0/restore"
+    $existing = Invoke-TestPost $restoreUrl @{}
+    Assert-True ($existing.ok -and $existing.image.local_url -eq $generation.images[0].local_url) "recovery endpoint did not reuse the saved file"
+    & {
+        # Exercise the Windows download process on the local fixture, independently of public DNS.
+        $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $appDir 'openai_images_webui_no_python_config.ps1'), [ref]$tokens, [ref]$errors)
+        foreach ($def in $ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Invoke-ImageDownloadHop','New-HttpException')}, $true)) {
+            Invoke-Expression $def.Extent.Text
+        }
+        $part = Join-Path $testRoot ("download " + [char]0x56fe + ".part")
+        $hop = Invoke-ImageDownloadHop ([Uri]($baseUrl + $existing.image.local_url)) ([Net.IPAddress]::Loopback) $part 8000
+        $original = Join-Path (Join-Path $appDir 'outputs') $generation.images[0].filename
+        Assert-True ($hop.status -eq 200 -and (Get-FileHash -LiteralPath $part).Hash -eq (Get-FileHash -LiteralPath $original).Hash) "system curl did not return the original image bytes"
+    }
 
     $replayed = Invoke-TestPost "$baseUrl/api/generate" ([ordered]@{
         prompt = "自动化测试图片"

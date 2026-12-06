@@ -46,7 +46,7 @@ function Read-ConfigFile([string]$path) {
 }
 
 $Config = Read-ConfigFile $ConfigPath
-$AppVersion = "v1.9.0"
+$AppVersion = "v1.9.1"
 $UpdateRepo = "dh666i/imageBot"
 $script:ShutdownRequested = $false
 
@@ -378,62 +378,145 @@ function Save-ImageFromBase64([string]$base64, [string]$mime, [string]$prefix, [
     }
 }
 
-function Test-ProviderImageUrl([string]$url, [string]$base) {
-    $uri = $null
-    return ($base -eq "https://www.chichiapi.cn" -and [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri) -and
-        $uri.Scheme -eq "https" -and $uri.IsDefaultPort -and -not $uri.UserInfo -and $uri.DnsSafeHost -eq "image.cjyyswq.com")
+function Test-PublicImageAddress([Net.IPAddress]$address) {
+    if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
+    $b = $address.GetAddressBytes()
+    if ($b.Length -eq 16) {
+        if (($b[0] -band 0xe0) -ne 0x20 -or ($b[0] -eq 0x20 -and $b[1] -eq 2)) { return $false }
+        return -not ($b[0] -eq 0x20 -and $b[1] -eq 1 -and ($b[2] -lt 2 -or ($b[2] -eq 13 -and $b[3] -eq 184)))
+    }
+    if ($b[0] -in @(0,10,127) -or $b[0] -ge 224) { return $false }
+    if ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -lt 128) { return $false }
+    if ($b[0] -eq 169 -and $b[1] -eq 254) { return $false }
+    if ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -lt 32) { return $false }
+    if ($b[0] -eq 192 -and ($b[1] -eq 168 -or ($b[1] -eq 0 -and $b[2] -in @(0,2)) -or ($b[1] -eq 88 -and $b[2] -eq 99))) { return $false }
+    if ($b[0] -eq 198 -and ($b[1] -in @(18,19) -or ($b[1] -eq 51 -and $b[2] -eq 100))) { return $false }
+    return -not ($b[0] -eq 203 -and $b[1] -eq 0 -and $b[2] -eq 113)
 }
 
-function Save-ProviderImage([string]$url, [string]$base, [string]$prefix, [int]$index, [int]$timeoutMs) {
-    if (-not $SaveOutputs -or $timeoutMs -lt 100 -or -not (Test-ProviderImageUrl $url $base)) { return $null }
-    $request = [Net.HttpWebRequest]::Create($url)
-    $request.AllowAutoRedirect = $false
-    $request.Timeout = $timeoutMs
-    $request.ReadWriteTimeout = $timeoutMs
-    $request.Accept = "image/png,image/jpeg,image/webp"
-    $response = $null
-    $stream = $null
-    $buffer = [IO.MemoryStream]::new()
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    $limit = 32MB
-    try {
-        $response = $request.GetResponse()
-        if ([int]$response.StatusCode -ne 200 -or $response.ContentLength -gt $limit) { return $null }
-        $stream = $response.GetResponseStream()
-        $chunk = [byte[]]::new(65536)
-        while ($true) {
-            $remaining = $timeoutMs - [int]$timer.ElapsedMilliseconds
-            if ($remaining -le 0) { return $null }
-            if ($stream.CanTimeout) { $stream.ReadTimeout = $remaining }
-            $count = $stream.Read($chunk, 0, $chunk.Length)
-            if ($count -eq 0) { break }
-            if ($buffer.Length + $count -gt $limit) { return $null }
-            $buffer.Write($chunk, 0, $count)
-        }
-        if ($buffer.Length -lt 12 -or ($response.ContentLength -ge 0 -and $buffer.Length -ne $response.ContentLength)) { return $null }
-        $bytes = $buffer.GetBuffer()
-        $signature = [BitConverter]::ToString($bytes, 0, 12)
-        $mime = if ($signature.StartsWith("89-50-4E-47-0D-0A-1A-0A")) { "image/png" }
-            elseif ($signature.StartsWith("FF-D8-FF")) { "image/jpeg" }
-            elseif ($signature -match '^52-49-46-46-.{11}-57-45-42-50$') { "image/webp" }
-            else { return $null }
-        Ensure-Directory $OutputDir
-        $name = New-OutputFileName $prefix $index $mime
-        $path = Join-Path $OutputDir $name
-        $file = $null
-        try {
-            $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-            try { $buffer.WriteTo($file) } finally { $file.Dispose() }
-        } catch {
-            if ($null -ne $file) { [IO.File]::Delete($path) }
-            throw
-        }
-        return [ordered]@{ filename = $name; local_url = "/outputs/$name"; mime_type = $mime; bytes = $buffer.Length }
-    } finally {
-        if ($null -ne $stream) { $stream.Dispose() }
-        if ($null -ne $response) { $response.Dispose() }
-        $buffer.Dispose()
+function Resolve-ImageDownloadAddress([Uri]$uri, [int]$timeoutMs) {
+    if ($uri.Scheme -notin @('http','https') -or -not $uri.IsDefaultPort -or $uri.UserInfo -or $uri.HostNameType -notin @('Dns','IPv4','IPv6')) {
+        throw (New-HttpException 400 "此链接不支持自动取回，请打开原链接查看。")
     }
+    $hostname = $uri.IdnHost
+    $literal = $null
+    if ([Net.IPAddress]::TryParse($hostname, [ref]$literal)) {
+        $addresses = @($literal)
+    } else {
+        if ($hostname -notmatch '\.' -or $hostname -match '(?i)\.(localhost|local|internal|home\.arpa)\.?$') { throw (New-HttpException 400 "只支持从公网图片地址取回原图。") }
+        $lookup = [Net.Dns]::GetHostAddressesAsync($hostname)
+        if (-not $lookup.Wait($timeoutMs)) { throw (New-HttpException 504 "图片服务器响应超时，可以稍后再试。") }
+        $addresses = @($lookup.GetAwaiter().GetResult())
+    }
+    if (-not $addresses.Count) { throw (New-HttpException 502 "未找到图片服务器。") }
+    foreach ($address in $addresses) {
+        if (-not (Test-PublicImageAddress $address)) { throw (New-HttpException 400 "只支持从公网图片地址取回原图。") }
+    }
+    return @($addresses | Sort-Object { $_.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork })[0]
+}
+
+function Invoke-ImageDownloadHop([Uri]$uri, [Net.IPAddress]$address, [string]$part, [int]$timeoutMs) {
+    # Pin the checked address while preserving the host for TLS. Recheck every redirect.
+    $curl = Join-Path ([Environment]::SystemDirectory) 'curl.exe'
+    if (-not [IO.File]::Exists($curl)) { throw (New-HttpException 502 "系统缺少 curl.exe，请打开原链接下载图片。") }
+    $timeout = ([Math]::Max(1, $timeoutMs) / 1000).ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)
+    $urlText = $uri.AbsoluteUri
+    if ($urlText -match '["\\\x00-\x1f]') { throw (New-HttpException 400 "图片链接格式异常。") }
+    $config = @('url = "' + $urlText + '"')
+    $config += 'header = "Accept: image/png,image/jpeg,image/webp"'
+    $config += 'user-agent = "ImageBot"'
+    $proxy = [Net.WebRequest]::GetSystemWebProxy().GetProxy($uri)
+    $useProxy = $null -ne $proxy -and $proxy -ne $uri -and $proxy.Scheme -in @('http','https')
+    if ($useProxy) {
+        $config += 'proxy = "' + $proxy.GetComponents([UriComponents]::SchemeAndServer, [UriFormat]::UriEscaped) + '"'
+        $config += 'noproxy = ""'
+        $config += 'proxytunnel'
+    } else {
+        $config += 'noproxy = "*"'
+    }
+    if ($uri.HostNameType -eq 'Dns') {
+        $ipText = $address.IPAddressToString
+        if ($address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6) { $ipText = "[$ipText]" }
+        $config += 'connect-to = "' + $uri.IdnHost + ':' + $uri.Port + ':' + $ipText + ':' + $uri.Port + '"'
+    }
+    $config += 'output = "' + $part.Replace('\','/') + '"'
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = $curl
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    # Windows PowerShell can prepend a BOM to redirected stdin. Use an explicit UTF-8 file.
+    $configPath = [IO.Path]::GetTempFileName()
+    $process = $null
+    try {
+        [IO.File]::WriteAllLines($configPath, [string[]]$config, [Text.UTF8Encoding]::new($false))
+        $start.Arguments = '--disable --silent --globoff --proto =http,https --max-filesize 33554432 --max-time ' + $timeout + ' --write-out "%{http_code}\n%{redirect_url}" --config "' + $configPath + '"'
+        $process = [Diagnostics.Process]::Start($start)
+        $report = $process.StandardOutput.ReadToEndAsync()
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $process.WaitForExit(200)) {
+            if ($deadline.ElapsedMilliseconds -gt ($timeoutMs + 500)) { throw (New-HttpException 504 "下载原图超时，可以稍后再试。") }
+            # Older Windows curl builds only enforce --max-filesize for known content lengths.
+            $partial = [IO.FileInfo]::new($part)
+            if ($partial.Exists -and $partial.Length -gt 32MB) { throw (New-HttpException 413 "原图超过 32 MB，请打开原链接下载。") }
+        }
+        if ($process.ExitCode -eq 63) { throw (New-HttpException 413 "原图超过 32 MB，请打开原链接下载。") }
+        if ($process.ExitCode -eq 28) { throw (New-HttpException 504 "下载原图超时，可以稍后再试。") }
+        if ($process.ExitCode -ne 0) { throw (New-HttpException 502 "无法下载原图，请检查网络和输出目录后再试（curl $($process.ExitCode)）。") }
+        $parts = $report.GetAwaiter().GetResult().TrimEnd() -split '\n', 2
+        return @{ status = [int]$parts[0]; location = [string]$parts[1] }
+    } finally {
+        if ($null -ne $process) {
+            if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+            $process.Dispose()
+        }
+        [IO.File]::Delete($configPath)
+    }
+}
+
+function Save-ProviderImage([string]$url, [string]$prefix, [int]$index, [int]$timeoutMs) {
+    $uri = $null
+    if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri)) { throw (New-HttpException 400 "历史记录中的图片链接不完整。") }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $part = Join-Path $OutputDir ('.image-' + [Guid]::NewGuid().ToString('N') + '.part')
+    try {
+        Ensure-Directory $OutputDir
+        for ($hop = 0; $hop -le 3; $hop++) {
+            $remaining = $timeoutMs - [int]$timer.ElapsedMilliseconds
+            if ($remaining -lt 100) { throw (New-HttpException 504 "图片下载等待超时，可以稍后再试。") }
+            $address = Resolve-ImageDownloadAddress $uri $remaining
+            $remaining = $timeoutMs - [int]$timer.ElapsedMilliseconds
+            if ($remaining -lt 100) { throw (New-HttpException 504 "图片下载等待超时，可以稍后再试。") }
+            $reply = Invoke-ImageDownloadHop $uri $address $part $remaining
+            if ($reply.status -eq 200) { break }
+            if ($reply.status -in @(301,302,303,307,308) -and $hop -lt 3 -and $reply.location) {
+                $nextUri = $null
+                if ([Uri]::TryCreate($uri, $reply.location, [ref]$nextUri) -and ($uri.Scheme -eq 'http' -or $nextUri.Scheme -eq 'https')) {
+                    $uri = $nextUri
+                    continue
+                }
+            }
+            if ($reply.status -in @(401,403,404,410)) { throw (New-HttpException 410 "图片服务器拒绝访问或原链接已过期（HTTP $($reply.status)）。") }
+            throw (New-HttpException 502 "图片服务器未返回原图（HTTP $($reply.status)）。")
+        }
+        $file = [IO.File]::OpenRead($part)
+        try {
+            $length = $file.Length
+            $header = [byte[]]::new(12)
+            if ($length -gt 32MB -or $file.Read($header,0,12) -ne 12) { throw (New-HttpException 502 "图片文件不完整或超过大小限制。") }
+            $signature = [BitConverter]::ToString($header)
+        } finally { $file.Dispose() }
+        $mime = if ($signature.StartsWith('89-50-4E-47-0D-0A-1A-0A')) { 'image/png' }
+            elseif ($signature.StartsWith('FF-D8-FF')) { 'image/jpeg' }
+            elseif ($signature -match '^52-49-46-46-.{11}-57-45-42-50$') { 'image/webp' }
+            else { throw (New-HttpException 502 "链接返回的内容不是 PNG、JPEG 或 WebP 图片。") }
+        $name = New-OutputFileName $prefix $index $mime
+        [IO.File]::Move($part, (Join-Path $OutputDir $name))
+        return [ordered]@{ filename = $name; local_url = "/outputs/$name"; mime_type = $mime; bytes = $length }
+    } catch {
+        if ($_.Exception.Data['Status']) { throw }
+        throw (New-HttpException 502 "取回原图失败，请检查网络连接和输出目录的写入权限。")
+    } finally { if ([IO.File]::Exists($part)) { [IO.File]::Delete($part) } }
 }
 
 function Write-AppLog([string]$level, [string]$message) {
@@ -453,6 +536,7 @@ function Redact-Raw($parsed) {
                 if ($null -ne $item.PSObject.Properties["b64_json"]) {
                     $item.b64_json = "<base64 omitted>"
                 }
+                if ([string]$item.url -match '^data:image/') { $item.url = "<base64 omitted>" }
             }
         }
         return $copy
@@ -474,6 +558,11 @@ function Normalize-Images($parsed, $apiPayload, [string]$prefix, [string]$base =
         $url = ([string](Get-Prop $item "url" "")).Trim()
         $fmt = [string](Get-Prop $item "output_format" $preferredFormat)
         $mime = Image-MimeType $fmt
+        $encoded = if ($b64) { $b64 } else { $url }
+        if ($encoded -match '^data:(image/(?:png|jpe?g|webp));base64,') {
+            $mime = if ($Matches[1] -eq 'image/jpg') { 'image/jpeg' } else { $Matches[1].ToLowerInvariant() }
+            $b64 = $encoded.Substring($Matches[0].Length)
+        }
         $src = ""
         $saved = $null
 
@@ -485,11 +574,17 @@ function Normalize-Images($parsed, $apiPayload, [string]$prefix, [string]$base =
                 Write-AppLog "warn" "保存图片失败：$($_.Exception.Message)"
             }
         } elseif ($url.Length -gt 0) {
-            $src = $url
-            if ($SaveOutputs -and (Test-ProviderImageUrl $url $base)) {
+            $uri = $null
+            $resolved = if ($base) { [Uri]::TryCreate(([Uri]($base.TrimEnd('/') + '/')), $url, [ref]$uri) }
+                else { [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri) }
+            if (-not $resolved -or $uri.Scheme -notin @('http','https') -or $uri.UserInfo) { continue }
+            $src = $uri.AbsoluteUri
+            if ($SaveOutputs) {
                 try {
-                    $saved = Save-ProviderImage $url $base $prefix $index (12000 - [int]$downloadTimer.ElapsedMilliseconds)
-                } catch { Write-AppLog "warn" "第 $index 张图片未能下载到本地，已保留原结果链接。" }
+                    $saved = Save-ProviderImage $src $prefix $index (15000 - [int]$downloadTimer.ElapsedMilliseconds)
+                } catch {
+                    Write-AppLog "warn" "第 $index 张图片未能保存（$($_.Exception.Message)）。已保留原图链接。"
+                }
                 if ($null -ne $saved) { $src = $saved.local_url; $mime = $saved.mime_type }
             }
         }
@@ -557,6 +652,35 @@ function Write-HistoryLinesAtomic($lines, [string]$historyPath = $HistoryFile) {
         Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
     }
+}
+
+function Restore-HistoryImage([string]$recordId, [int]$index) {
+    if (-not (Test-Path -LiteralPath $HistoryFile)) { throw (New-HttpException 404 "这条生成记录已不存在。") }
+    $lines = @(Get-Content -LiteralPath $HistoryFile -Encoding UTF8)
+    for ($lineIndex = $lines.Count - 1; $lineIndex -ge 0; $lineIndex--) {
+        try { $record = ConvertFrom-Json -InputObject $lines[$lineIndex] -ErrorAction Stop } catch { continue }
+        if ($recordId -cne $record.request_id -and $recordId -cne $record.id) { continue }
+        if ($record.status -ne 'success' -or $index -lt 0 -or $index -ge @($record.images).Count) { throw (New-HttpException 404 "这条记录中没有所选图片。") }
+        $item = @($record.images)[$index]
+        if ($item.local_url -match '^/outputs/([\w.-]+\.(?:png|webp|jpe?g))$' -and [IO.File]::Exists((Join-Path $OutputDir $Matches[1]))) {
+            return [ordered]@{ ok = $true; image = $item }
+        }
+        if ([string]$item.src -notmatch '^https?://') { throw (New-HttpException 410 "原图文件已丢失，历史记录中也没有可取回的链接。") }
+        # Only the stored URL is used. Recovery never starts another generation.
+        $saved = Save-ProviderImage ([string]$item.src) 'restore' ($index + 1) 45000
+        $image = [ordered]@{ src = $saved.local_url; local_url = $saved.local_url; filename = $saved.filename; bytes = $saved.bytes; mime_type = $saved.mime_type }
+        $record.images = @($record.images)
+        $record.images[$index] = $image
+        try {
+            $lines[$lineIndex] = To-JsonText $record 80
+            Write-HistoryLinesAtomic $lines
+        } catch {
+            [IO.File]::Delete((Join-Path $OutputDir $saved.filename))
+            throw (New-HttpException 500 "更新本地历史失败，请检查输出目录的写入权限。")
+        }
+        return [ordered]@{ ok = $true; image = $image }
+    }
+    throw (New-HttpException 404 "没有找到这条生成记录。")
 }
 
 function Save-HistoryInputImages($payload) {
@@ -2474,6 +2598,12 @@ function Route-Request($client, $req) {
     }
     if ($method -eq "GET" -and $path -eq "/api/history") {
         Send-Json $client 200 (Get-HistoryPage ([string]$req.path))
+        return
+    }
+    if ($method -eq "POST" -and $path -match '^/api/history/([A-Za-z0-9._-]{1,100})/images/([0-9]{1,3})/restore$') {
+        $recordId = $Matches[1]
+        $imageIndex = [int]$Matches[2]
+        Send-Json $client 200 (Restore-HistoryImage $recordId $imageIndex)
         return
     }
     if ($method -eq "GET" -and $path -match '^/api/requests/([A-Za-z0-9._-]{8,100})$') {

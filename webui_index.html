@@ -154,6 +154,11 @@ button, a { transition: background .15s, border-color .15s; }
 .image-card img { display: block; width: 100%; max-height: 640px; object-fit: contain; background: var(--panel-strong); }
 .image-preview { display: block; width: 100%; padding: 0; border: 0; background: var(--panel-strong); cursor: zoom-in; }
 .image-preview:focus-visible { outline-offset: -4px; }
+.image-preview[hidden] { display: none; }
+.image-missing { display: grid; min-height: 100px; padding: 20px; place-items: center; background: var(--panel-strong); color: var(--muted); font-size: 14px; }
+.image-recovery { padding: 10px 14px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.image-recovery .field-help { flex: 1 1 100%; }
+.image-recovery a { color: var(--muted); text-underline-offset: 3px; }
 .image-viewer { position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; padding: 24px; background: #00000080; }
 .viewer-panel { width: 100%; height: 100%; min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; box-shadow: var(--shadow); }
 .viewer-head, .viewer-foot { display: flex; align-items: center; gap: 12px; padding: 12px 20px; }
@@ -1241,12 +1246,13 @@ async function requestJSON(path, payload, options = {}) {
 }
 
 function imageResult(images, meta = {}) {
-  images = arr(images).filter(item => item && (item.local_url || item.src));
+  images = arr(images).map((item, sourceIndex) => item && ({ ...item, sourceIndex })).filter(item => item && (item.local_url || item.src));
   state.currentImages = images;
   if (!images.length) return "请求完成，但没有可显示图片。";
   const batchId = `batch-${state.nextBatchId++}`;
   state.resultBatches[batchId] = images;
   state.requestBatches[batchId] = meta.request || state.lastRequest || null;
+  const recordId = meta.historyItem && (meta.historyItem.request_id || meta.historyItem.id) || state.requestBatches[batchId]?.requestId;
   const title = meta.history ? "历史结果" : meta.replayed ? "已恢复结果" : "生成完成";
   const actions = images.length > 1 ? `<button class="small-btn" onclick="downloadAllImages('${batchId}')">下载全部</button>` : "";
   return `
@@ -1257,9 +1263,12 @@ function imageResult(images, meta = {}) {
     <div class="image-grid">
       ${images.map((item, index) => {
         const src = item.local_url || item.src || "";
-        return `<div class="image-card">
-          <button class="image-preview" onclick="openImageViewer('${batchId}',${index},this)" aria-label="查看生成图片 ${index + 1}"><img src="${attr(src)}" alt="生成结果 ${index + 1}" loading="lazy" onload="scrollBottom()"></button>
-          ${!item.local_url && /^https?:\/\//i.test(src) ? '<small class="field-help">仅保留了网上的图片链接，请及时下载。</small>' : ""}
+        const remote = !item.local_url && /^https?:\/\//i.test(src);
+        item.recordId = recordId;
+        return `<div class="image-card" id="card-${batchId}-${index}">
+          <button class="image-preview" onclick="openImageViewer('${batchId}',${index},this)" aria-label="查看生成图片 ${index + 1}"><img src="${attr(src)}" alt="生成结果 ${index + 1}" loading="lazy" referrerpolicy="no-referrer" onload="scrollBottom()" onerror="this.parentElement.hidden=true;this.parentElement.nextElementSibling.classList.remove('hidden')"></button>
+          <div class="image-missing hidden" role="status">${remote ? "原图预览加载失败" : "本地图片无法打开"}</div>
+          ${remote ? `<div class="image-recovery"><span class="field-help" role="status">这张图目前只有在线链接。</span>${recordId ? `<button class="btn" data-restore onclick="recoverResultImage('${batchId}',${index})">${icon("download")}找回原图</button>` : ""}<a href="${attr(src)}" target="_blank" rel="noopener noreferrer">打开原链接</a></div>` : ""}
           <div class="image-actions">
             <button onclick="downloadImage('${batchId}',${index})">${icon("download")}下载</button>
             <button onclick="runActionForImage(this, '${batchId}', ${index})">${icon("edit")}继续修改</button>
@@ -2025,21 +2034,82 @@ async function exportHistory() {
   }
 }
 
-window.downloadImage = (batchId, index) => {
+const pendingImageRestores = new Map();
+
+async function restoreResultFile(item) {
+  if (item.local_url || !item.recordId || !/^https?:\/\//i.test(item.src)) return item;
+  const key = `${item.recordId}:${item.sourceIndex}`;
+  if (pendingImageRestores.has(key)) return pendingImageRestores.get(key);
+  const task = (async () => {
+    const url = `/api/history/${encodeURIComponent(item.recordId)}/images/${item.sourceIndex}/restore`;
+    const response = await fetch(url, { method: "POST" });
+    const body = await response.json();
+    if (!response.ok || !body.image?.local_url) throw new Error(body.error?.message || "取回图片失败，请稍后再试。");
+    for (const [batchId, images] of Object.entries(state.resultBatches)) {
+      images.forEach((entry, index) => {
+        if (entry.recordId !== item.recordId || entry.sourceIndex !== item.sourceIndex) return;
+        Object.assign(entry, body.image);
+        const card = qs(`card-${batchId}-${index}`);
+        if (card) {
+          card.querySelector(".image-missing").classList.add("hidden");
+          card.querySelector(".image-preview").hidden = false;
+          card.querySelector(".image-preview img").src = entry.local_url;
+          card.querySelector(".image-recovery")?.remove();
+        }
+        if (state.viewer?.batchId === batchId && state.viewer.index === index) renderViewer();
+      });
+    }
+    const record = state.historyItems.find(row => (row.request_id || row.id) === item.recordId);
+    if (record && arr(record.images)[item.sourceIndex]) {
+      Object.assign(arr(record.images)[item.sourceIndex], body.image);
+      renderHistory();
+    }
+    return body.image;
+  })();
+  pendingImageRestores.set(key, task);
+  try { return await task; } finally { pendingImageRestores.delete(key); }
+}
+
+window.recoverResultImage = async (batchId, index, viewerButton) => {
+  const item = state.resultBatches[batchId]?.[index];
+  if (!item) return;
+  const card = qs(`card-${batchId}-${index}`);
+  const buttons = [card?.querySelector("[data-restore]"), viewerButton].filter(Boolean);
+  const note = card?.querySelector(".image-recovery .field-help");
+  buttons.forEach(button => { button.disabled = true; button.textContent = "正在取回…"; });
+  try {
+    await restoreResultFile(item);
+    showToast("原图已保存到本机。");
+  } catch (error) {
+    const message = error.message || "取回失败，请检查网络后再试。";
+    if (note) note.textContent = message;
+    if (viewerButton?.isConnected) qs("viewerStatus").querySelector("span").textContent = message;
+    showToast(message);
+  } finally {
+    buttons.forEach(button => { button.disabled = false; button.textContent = "找回原图"; });
+  }
+};
+
+window.downloadImage = async (batchId, index) => {
   const item = arr(state.resultBatches[batchId])[index];
   if (!item) return;
-  const src = item.local_url || item.src;
+  let src = item.local_url || item.src;
   if (!src) return;
+  if (!item.local_url && item.recordId && /^https?:\/\//i.test(src) && state.config?.save_outputs) {
+    try { src = (await restoreResultFile(item)).local_url; }
+    catch (error) { showToast(error.message); return; }
+  }
   const link = document.createElement("a");
   link.href = src;
+  if (/^https?:\/\//i.test(src)) { link.target = "_blank"; link.rel = "noopener noreferrer"; }
   link.download = item.filename || `image-${index + 1}.png`;
   document.body.appendChild(link);
   link.click();
   link.remove();
 };
 
-window.downloadAllImages = batchId => {
-  arr(state.resultBatches[batchId]).forEach((_, index) => setTimeout(() => window.downloadImage(batchId, index), index * 180));
+window.downloadAllImages = async batchId => {
+  for (const [index] of arr(state.resultBatches[batchId]).entries()) await window.downloadImage(batchId, index);
 };
 
 async function normalizeResultBlob(blob, filename) {
@@ -2073,9 +2143,10 @@ window.editResultImage = async (batchId, index) => {
   if (state.busy || !confirmDraftReplacement()) return;
   const item = arr(state.resultBatches[batchId])[index];
   if (!item) return;
-  const src = item.local_url || item.src;
+  let src = item.local_url || item.src;
   if (!src) return;
   try {
+    if (!item.local_url && item.recordId && /^https?:\/\//i.test(src) && state.config?.save_outputs) src = (await restoreResultFile(item)).local_url;
     const response = await fetch(src);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const blob = await response.blob();
@@ -2176,6 +2247,7 @@ function renderViewer() {
   qs("viewerStatus").innerHTML = '<span class="spinner"></span><span>载入图片中...</span>';
   qs("viewerStage").setAttribute("aria-busy", "true");
   const image = new Image();
+  image.referrerPolicy = "no-referrer";
   image.alt = `生成图片 ${viewer.index + 1}`;
   image.className = "hidden";
   image.onload = () => {
@@ -2191,11 +2263,13 @@ function renderViewer() {
   image.onerror = () => {
     if (state.viewer !== viewer || viewer.renderToken !== token) return;
     qs("viewerStage").setAttribute("aria-busy", "false");
-    qs("viewerStatus").innerHTML = '<span>图片无法载入，文件可能已被删除。</span>';
+    const remote = !item.local_url && /^https?:\/\//i.test(item.src);
+    qs("viewerStatus").innerHTML = remote ? '<span>在线原图加载失败。</span>' : '<span>本地图片无法打开，请检查输出目录。</span>';
     const retry = document.createElement("button");
     retry.className = "btn";
-    retry.textContent = "重新载入";
-    retry.addEventListener("click", renderViewer);
+    const recover = remote && item.recordId;
+    retry.textContent = recover ? "找回原图" : "重新载入";
+    retry.addEventListener("click", () => recover ? window.recoverResultImage(viewer.batchId, viewer.index, retry) : renderViewer());
     qs("viewerStatus").appendChild(retry);
   };
   qs("viewerCanvas").replaceChildren(image);

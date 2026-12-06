@@ -91,11 +91,13 @@ foreach ($model in @("gpt-image-2.6-super", "gpt-image-2-super")) {
     $stale = Get-ImageRequestOptions @{ request_mode='auto'; quality='max'; complexity='medium'; output_compression='stale' } $model
     Assert-True ($stale.Count -eq 1 -and $stale.model -eq $model) "discarded fields from an older draft were validated or sent"
 }
-Assert-True (Test-ProviderImageUrl "https://image.cjyyswq.com/results/test.png" "https://www.chichiapi.cn") "provider CDN not recognized"
-foreach ($address in @('https://image.cjyyswq.com.other.test/a', 'https://other.test/a', 'http://image.cjyyswq.com/a', 'https://image.cjyyswq.com:8443/a', 'https://user@image.cjyyswq.com/a')) {
-    Assert-True (-not (Test-ProviderImageUrl $address "https://www.chichiapi.cn")) "unexpected download target accepted"
+foreach ($address in @('127.0.0.1','10.0.0.1','172.16.0.1','192.168.0.1','169.254.1.1','100.64.0.1','::1','fd00::1','fe80::1','::ffff:127.0.0.1','2002:7f00:1::1')) {
+    Assert-True (-not (Test-PublicImageAddress ([Net.IPAddress]::Parse($address)))) "non-public image destination accepted"
 }
-Assert-True (-not (Test-ProviderImageUrl "https://image.cjyyswq.com/a" "https://other.test")) "unrelated provider triggered a remote save"
+foreach ($url in @('file:///test.png','https://localhost/test','https://127.0.0.1/test','https://8.8.8.8:8080/test','https://u@8.8.8.8/test')) {
+    Assert-Throws { Resolve-ImageDownloadAddress ([Uri]$url) 1000 } "unexpected image URL accepted"
+}
+Assert-True ((Resolve-ImageDownloadAddress ([Uri]'https://8.8.8.8/test') 1000).IPAddressToString -eq '8.8.8.8') "public image address rejected"
 $oldCapabilities = To-JsonText (Get-ImageModelCapabilities "gpt-image-2")
 Assert-True ($oldCapabilities -match '"complexities":\[\]') "unsupported complexities must serialize as an empty array"
 
@@ -122,6 +124,10 @@ Assert-True ($base64Images[0].mime_type -eq "image/png") "Base64 response got th
 
 $raw = Redact-Raw $base64Response
 Assert-True ([string](Get-Prop $raw.data[0] "b64_json" "") -eq "<base64 omitted>") "raw response did not redact base64"
+$inline = ('{"data":[{"url":"data:image/webp;base64,' + $base64 + '"}]}') | ConvertFrom-Json
+$inlineImages = @(Normalize-Images $inline @{} 'generate')
+Assert-True ($inlineImages.Count -eq 1 -and $inlineImages[0].src -ceq $inline.data[0].url -and $inlineImages[0].mime_type -eq 'image/webp') "inline image in URL field was lost"
+Assert-True ((Redact-Raw $inline).data[0].url -eq '<base64 omitted>') "inline image was repeated in diagnostics"
 
 $recoveryRoot = Join-Path ([IO.Path]::GetTempPath()) ("ImageBot-RecoveryTest-" + [Guid]::NewGuid().ToString("N"))
 try {
@@ -213,14 +219,56 @@ try {
         Assert-True ((To-JsonText $test) -notmatch 'test-only-key') "key was returned by connection test"
     }
     & {
-        function Save-ProviderImage { return @{ local_url='/outputs/sample.jpg'; filename='sample.jpg'; mime_type='image/jpeg'; bytes=128 } }
-        $remote = @{ data = @(@{url = 'https://image.cjyyswq.com/test'}) }
-        $saved = @(Normalize-Images $remote @{} 'generate' 'https://www.chichiapi.cn')
-        Assert-True ($saved.Count -eq 1 -and $saved[0].saved -and $saved[0].mime_type -eq 'image/jpeg') "downloaded image metadata incorrect"
-        Assert-True ((Compact-HistoryImages $saved).src -eq '/outputs/sample.jpg') "history did not keep a local URL"
-        function Save-ProviderImage { throw 'download failed' }
-        $fallback = @(Normalize-Images $remote @{} 'generate' 'https://www.chichiapi.cn')
-        Assert-True (-not $fallback[0].saved -and $fallback[0].src -eq $remote.data[0].url) "failed download discarded an existing generation"
+        $HistoryFile = Join-Path $recoveryRoot 'old-results.jsonl'
+        $original = 'https://relay.example.test/result/1'
+        $cdn = 'https://new-cdn.example.test/result.png'
+        $sample = Get-DataUrlBytes $mockGeneration.images[0].src
+        $visits = [Collections.Generic.List[string]]::new()
+        $mode = 'success'
+        function Resolve-ImageDownloadAddress([Uri]$uri, [int]$timeoutMs) {
+            if ($uri.DnsSafeHost -notin @('relay.example.test', 'new-cdn.example.test')) { throw (New-HttpException 400 'Untrusted test destination') }
+            return [Net.IPAddress]::Parse('8.8.8.8')
+        }
+        function Invoke-ImageDownloadHop([Uri]$uri, [Net.IPAddress]$address, [string]$part, [int]$timeoutMs) {
+            $visits.Add($uri.AbsoluteUri)
+            if ($mode -eq 'blocked') { return @{status=302;location='https://localhost/test'} }
+            if ($mode -eq 'expired') { return @{status=410} }
+            if ($uri.AbsoluteUri -eq $original) { return @{status=307;location=$cdn} }
+            if ($mode -eq 'html') { [IO.File]::WriteAllText($part,'<html>link expired</html>') }
+            else { [IO.File]::WriteAllBytes($part, $sample) }
+            return @{status=200}
+        }
+        $remote = @{data=@(@{url='result/1'})}
+        $saved = @(Normalize-Images $remote @{} 'generate' 'https://relay.example.test')
+        Assert-True ($saved.Count -eq 1 -and $saved[0].saved -and $saved[0].mime_type -eq 'image/png') "relative result / CDN redirect was not saved"
+        Assert-True (($visits -join ' ') -eq "$original $cdn" -and (Compact-HistoryImages $saved).src -eq $saved[0].local_url) "result request or local history URL incorrect"
+        $hash = (Get-FileHash -LiteralPath (Join-Path $OutputDir $saved[0].filename)).Hash
+        $oldRow = [ordered]@{id='row-123';request_id='req-old-url';revision=3;parent_request_id='parent';status='success';images=@(@{src=$original;local_url=''},@{src=$original;local_url=''})}
+        $other = '{"id":"keep","custom_property":true}'
+        Write-HistoryLinesAtomic @($other, (To-JsonText $oldRow)) $HistoryFile
+        $SaveOutputs = $false
+        $visits.Clear()
+        $held = @(Normalize-Images $remote @{} 'generate' 'https://relay.example.test')
+        Assert-True (-not $held[0].saved -and $held[0].src -eq $original -and $visits.Count -eq 0) "save-disabled generation downloaded an image"
+        $restored = Restore-HistoryImage 'req-old-url' 1
+        Assert-True ($visits.Count -eq 2 -and $restored.ok -and $hash -eq (Get-FileHash -LiteralPath (Join-Path $OutputDir $restored.image.filename)).Hash) "original image bytes were not restored"
+        $again = Restore-HistoryImage 'row-123' 1
+        Assert-True ($visits.Count -eq 2 -and $again.image.local_url -eq $restored.image.local_url) "recovery redownloaded an existing image"
+        $lines = @(Get-Content -LiteralPath $HistoryFile -Encoding UTF8)
+        $row = ConvertFrom-Json $lines[1]
+        Assert-True ($lines[0] -ceq $other -and $row.revision -eq 3 -and $row.parent_request_id -eq 'parent' -and $row.images.Count -eq 2 -and $row.images[0].src -eq $original -and $row.images[1].src -eq $restored.image.local_url) "recovery modified neighboring history or lost the repair"
+        $before = (Get-FileHash -LiteralPath $HistoryFile).Hash
+        foreach ($mode in @('expired','html','blocked')) {
+            $visits.Clear()
+            Assert-Throws { Restore-HistoryImage 'req-old-url' 0 } "invalid download was marked recovered: $mode"
+            Assert-True ($before -eq (Get-FileHash -LiteralPath $HistoryFile).Hash) "failure changed original record"
+            Assert-True (@(Get-ChildItem -LiteralPath $OutputDir -Force -Filter '*.part').Count -eq 0) "partial download left on disk"
+            if ($mode -eq 'blocked') { Assert-True ($visits.Count -eq 1) "unsafe redirect was fetched" }
+        }
+        $SaveOutputs = $true
+        $mode = 'expired'
+        $fallback = @(Normalize-Images $remote @{} 'generate' 'https://relay.example.test')
+        Assert-True (-not $fallback[0].saved -and $fallback[0].src -eq $original) "failed download discarded the original link"
     }
 
     $script:UpstreamCalls = 0
